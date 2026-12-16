@@ -193,6 +193,341 @@ function cleanText(text: string | null | undefined): string {
     .trim();
 }
 
+// ---------------------------------------------------------------------------
+// In-page extraction
+//
+// extractProductInPage() and extractSearchInPage() run inside the browser via
+// page.evaluate(). They are serialized and sent to the page, so they must stay
+// self-contained: nothing declared outside their own body exists there.
+//
+// Everything is read in one pass on purpose. A locator read that matches
+// nothing waits out Playwright's 30s timeout, and one that matches twice
+// throws a strict-mode error - and Amazon renders several ids twice
+// (#acrPopover, #acrCustomerReviewText, #sellerProfileTriggerId).
+// ---------------------------------------------------------------------------
+
+interface RawProduct {
+  title: string;
+  byline: string;
+  price: string;
+  originalPrice: string;
+  discount: string;
+  rating: string;
+  ratingNumber: string;
+  reviewCount: string;
+  availability: string;
+  isPrime: boolean;
+  seller: string;
+  mainImage: string;
+  hiResImage: string;
+  thumbnails: string[];
+  features: string[];
+  description: string;
+  breadcrumbs: string[];
+  specRows: [string, string][];
+  bulletItems: string[];
+  extraItems: string[];
+}
+
+interface RawSearchItem {
+  asin: string;
+  title: string;
+  price: string;
+  rating: string;
+  reviewCount: string;
+  image: string;
+  isPrime: boolean;
+  isBestSeller: boolean;
+}
+
+interface RawSearch {
+  totalResults: string;
+  items: RawSearchItem[];
+}
+
+function extractProductInPage(): RawProduct {
+  // textContent minus inline <script>/<style> bodies and bidi marks.
+  const text = (el: Element | null | undefined): string => {
+    if (!el) return "";
+    const clone = el.cloneNode(true) as Element;
+    clone
+      .querySelectorAll("script, style, noscript")
+      .forEach((node) => node.remove());
+    return (clone.textContent || "")
+      .replace(/[\u200e\u200f]/g, "")
+      .replace(/\s+/g, " ")
+      .trim();
+  };
+  const first = (selector: string): Element | null =>
+    document.querySelector(selector);
+  const all = (selector: string): Element[] =>
+    Array.from(document.querySelectorAll(selector));
+  const isRendered = (el: Element): boolean => el.getClientRects().length > 0;
+  // The "Customer Reviews" row repeats the star widget along with its script.
+  const isReviewWidget = (el: Element): boolean =>
+    !!el.querySelector(
+      "#averageCustomerReviews, #acrPopover, .reviewCountTextLinkedHistogram"
+    );
+  // Newer layouts leave .a-offscreen empty and render the amount in
+  // aria-hidden parts instead.
+  const priceOf = (el: Element | null): string =>
+    el
+      ? text(el.querySelector(".a-offscreen")) ||
+        text(el.querySelector('[aria-hidden="true"]'))
+      : "";
+
+  let price = priceOf(first(".priceToPay, .apexPriceToPay"));
+  if (!price) {
+    // Stay inside the product's own columns so a carousel price further down
+    // the page is never mistaken for this product's price.
+    const hasMainColumns = !!first(
+      "#centerCol, #rightCol, #buybox, #apex_desktop"
+    );
+    const candidates = hasMainColumns
+      ? all(
+          "#centerCol .a-price, #rightCol .a-price, #buybox .a-price, #apex_desktop .a-price"
+        )
+      : all(".a-price");
+    for (const el of candidates) {
+      if (el.getAttribute("data-a-strike") === "true") continue;
+      price = priceOf(el);
+      if (price) break;
+    }
+  }
+  if (!price) {
+    price = text(
+      first(
+        "#priceblock_ourprice, #priceblock_dealprice, #corePrice_feature_div .a-price-whole"
+      )
+    );
+  }
+
+  const ratingEl = first("#acrPopover");
+
+  let description =
+    text(first("#productDescription")) ||
+    text(first("#bookDescription_feature_div .a-expander-content")) ||
+    text(first("#bookDescription_feature_div"));
+  if (!description) {
+    // Many listings only carry A+ ("From the manufacturer") content. Read it
+    // as rendered text: its markup is mostly scripts, styles and hidden
+    // carousel controls.
+    const aplus = first("#aplus");
+    if (aplus && isRendered(aplus)) {
+      description = ((aplus as HTMLElement).innerText || "")
+        .replace(/\s+/g, " ")
+        .trim();
+      const heading = text(aplus.querySelector("h2"));
+      if (heading && description.startsWith(heading)) {
+        description = description.slice(heading.length).trim();
+      }
+    }
+  }
+
+  const specSelectors = [
+    "#productDetails_techSpec_section_1 tr",
+    "#productDetails_detailBullets_sections1 tr",
+    "#technicalSpecifications_section_1 tr",
+    ".prodDetTable tr",
+    "#productDetails_db_sections tr",
+  ];
+  const specRows: [string, string][] = [];
+  for (const selector of specSelectors) {
+    for (const row of all(selector)) {
+      const th = row.querySelector("th");
+      const td = row.querySelector("td");
+      if (!th || !td || isReviewWidget(td)) continue;
+      specRows.push([text(th), text(td)]);
+    }
+  }
+
+  const mainImageEl = first("#landingImage, #imgBlkFront, #main-image");
+  const landingImageEl = first("#landingImage");
+  const merchantSelector =
+    '[offer-display-feature-name="desktop-merchant-info"] .offer-display-feature-text-message';
+
+  return {
+    title: text(first("#productTitle")),
+    byline: text(first("#bylineInfo")),
+    price,
+    originalPrice: text(
+      first(".basisPrice .a-offscreen, #priceblock_listprice, .a-text-strike")
+    ),
+    discount: text(first(".savingsPercentage, #dealprice_savings_percentage")),
+    rating:
+      (ratingEl && ratingEl.getAttribute("title")) ||
+      text(first("#averageCustomerReviews .a-icon-alt")),
+    ratingNumber: text(first("#acrPopover .a-color-base")),
+    reviewCount: text(first("#acrCustomerReviewText")),
+    availability: text(first("#availability")),
+    isPrime: all(
+      "#prime-badge, #prime-icon, #apex_desktop .a-icon-prime, #buybox .a-icon-prime"
+    ).some(isRendered),
+    seller:
+      text(first(merchantSelector)) ||
+      text(first("#sellerProfileTriggerId")) ||
+      text(first("#merchant-info")),
+    mainImage: (mainImageEl && mainImageEl.getAttribute("src")) || "",
+    hiResImage:
+      (landingImageEl && landingImageEl.getAttribute("data-old-hires")) || "",
+    thumbnails: all("#altImages img")
+      .slice(0, 5)
+      .map((img) => img.getAttribute("src") || ""),
+    features: all("#feature-bullets li span.a-list-item").map(text),
+    description,
+    breadcrumbs: all("#wayfinding-breadcrumbs_feature_div li a").map(text),
+    specRows,
+    bulletItems: all(
+      "#detailBullets_feature_div li, #productDetails_detailBullets_sections1 li"
+    )
+      .filter((li) => !isReviewWidget(li))
+      .map(text),
+    extraItems: all(
+      "#productDetails_expanderTables_dep498 tr, #detailBulletsWrapper_feature_div li"
+    )
+      .filter((el) => !isReviewWidget(el))
+      .map(text),
+  };
+}
+
+function extractSearchInPage(maxResults: number): RawSearch {
+  // textContent minus inline <script>/<style> bodies and bidi marks.
+  const text = (el: Element | null | undefined): string => {
+    if (!el) return "";
+    const clone = el.cloneNode(true) as Element;
+    clone
+      .querySelectorAll("script, style, noscript")
+      .forEach((node) => node.remove());
+    return (clone.textContent || "")
+      .replace(/[\u200e\u200f]/g, "")
+      .replace(/\s+/g, " ")
+      .trim();
+  };
+  const countFrom = (value: string): string => {
+    const match = value.match(/\d[\d.,\s]*\d|\d/);
+    return match ? match[0].trim() : "";
+  };
+
+  const totalSelectors = [
+    '[data-component-type="s-result-info-bar"] h2',
+    ".s-result-count",
+    '[data-component-type="s-result-info-bar"] .s-breadcrumb',
+    ".sg-col-inner h1",
+  ];
+  let totalResults = "";
+  for (const selector of totalSelectors) {
+    totalResults = text(document.querySelector(selector));
+    if (totalResults) break;
+  }
+
+  const items: RawSearchItem[] = [];
+  const cards = Array.from(
+    document.querySelectorAll('[data-component-type="s-search-result"]')
+  );
+  for (const item of cards) {
+    if (items.length >= maxResults) break;
+
+    const asin = item.getAttribute("data-asin") || "";
+    // The title <h2> sits inside the product link (older layouts put the link
+    // inside the <h2>).
+    const title = text(
+      item.querySelector("a h2") ||
+        item.querySelector("h2 a") ||
+        item.querySelector("h2") ||
+        item.querySelector(".a-link-normal .a-text-normal")
+    );
+    if (!asin || !title) continue;
+
+    const priceEl = item.querySelector(".a-price");
+    const price = priceEl
+      ? text(priceEl.querySelector(".a-offscreen")) ||
+        text(priceEl.querySelector('[aria-hidden="true"]'))
+      : "";
+
+    // The count link carries the exact number in aria-label ("20,601
+    // ratings"); its visible text is abbreviated ("(20.6K)").
+    let reviewCount = "";
+    const reviewLinks = Array.from(
+      item.querySelectorAll(
+        '[data-cy="reviews-block"] a, a[href*="customerReviews"]'
+      )
+    ).filter((link) => !link.classList.contains("a-popover-trigger"));
+    for (const link of reviewLinks) {
+      reviewCount =
+        countFrom(link.getAttribute("aria-label") || "") ||
+        text(link).replace(/[()]/g, "").trim();
+      if (reviewCount) break;
+    }
+
+    // .a-badge-text on its own also matches deal and "Amazon's Choice" badges.
+    const isBestSeller =
+      !!item.querySelector(
+        '.a-badge[id$="-best-seller"], [data-component-props*="best-seller"]'
+      ) ||
+      Array.from(item.querySelectorAll(".a-badge-text")).some((badge) =>
+        /best\s?seller/i.test(badge.textContent || "")
+      );
+
+    const imageEl = item.querySelector(".s-image");
+    items.push({
+      asin,
+      title,
+      price,
+      rating: text(item.querySelector('i[class*="a-icon-star"] .a-icon-alt')),
+      reviewCount,
+      image: (imageEl && imageEl.getAttribute("src")) || "",
+      isPrime: !!item.querySelector(".a-icon-prime"),
+      isBestSeller,
+    });
+  }
+
+  return { totalResults, items };
+}
+
+// "(20,601)" or "20,601 ratings" -> "20,601"
+function extractCount(text: string): string {
+  const match = text.match(/\d[\d.,\s]*\d|\d/);
+  return match ? match[0].trim() : "";
+}
+
+// Stores one spec and keeps the dedicated fields (dimensions, weight, date,
+// rank) in sync with it, whichever page section the spec came from.
+function addSpec(
+  result: ProductData,
+  rawKey: string,
+  rawValue: string,
+  overwrite: boolean
+): void {
+  const key = cleanText(rawKey);
+  const value = cleanText(rawValue);
+  if (!key || !value || key === value || value.includes("P.when")) return;
+  if (!overwrite && result.specs[key]) return;
+
+  result.specs[key] = value;
+
+  const lowerKey = key.toLowerCase();
+  if (
+    lowerKey.includes("dimension") &&
+    (!lowerKey.includes("package") || !result.productDimensions)
+  ) {
+    result.productDimensions = value;
+  }
+  // "Item Weight" is the usual label; package or shipping weight only fills
+  // a gap.
+  if (
+    lowerKey.includes("weight") &&
+    (lowerKey.includes("item") || !result.weight)
+  ) {
+    result.weight = value;
+  }
+  if (matchesAny(key, DATE_LABELS)) {
+    result.dateFirstAvailable = value;
+  }
+  if (matchesAny(key, RANKING_LABELS)) {
+    result.bestSellerRank = value;
+  }
+}
+
 async function scrapeAmazonProduct(url: string): Promise<ProductData> {
   const locale = getLocaleFromUrl(url);
   const result: ProductData = {
@@ -248,58 +583,13 @@ async function scrapeAmazonProduct(url: string): Promise<ProductData> {
       return result;
     }
 
-    result.title = cleanText(
-      await page
-        .locator("#productTitle")
-        .textContent()
-        .catch(() => "")
-    );
+    const raw = await page.evaluate(extractProductInPage);
 
-    result.brand = cleanBrand(
-      cleanText(
-        await page
-          .locator("#bylineInfo")
-          .textContent()
-          .catch(() => "")
-      )
-    );
-
-    result.price = cleanText(
-      await page
-        .locator(".a-price .a-offscreen")
-        .first()
-        .textContent()
-        .catch(() => "")
-    );
-    if (!result.price) {
-      result.price = cleanText(
-        await page
-          .locator(
-            "#priceblock_ourprice, #priceblock_dealprice, #corePrice_feature_div .a-price-whole"
-          )
-          .first()
-          .textContent()
-          .catch(() => "")
-      );
-    }
-
-    result.originalPrice = cleanText(
-      await page
-        .locator(
-          ".basisPrice .a-offscreen, #priceblock_listprice, .a-text-strike"
-        )
-        .first()
-        .textContent()
-        .catch(() => "")
-    );
-
-    result.discount = cleanText(
-      await page
-        .locator(".savingsPercentage, #dealprice_savings_percentage")
-        .first()
-        .textContent()
-        .catch(() => "")
-    );
+    result.title = cleanText(raw.title);
+    result.brand = cleanBrand(cleanText(raw.byline));
+    result.price = cleanText(raw.price);
+    result.originalPrice = cleanText(raw.originalPrice);
+    result.discount = cleanText(raw.discount);
 
     if (result.price) {
       if (result.price.includes("¥") || result.price.includes("￥")) {
@@ -325,63 +615,31 @@ async function scrapeAmazonProduct(url: string): Promise<ProductData> {
       }
     }
 
-    const ratingText = await page
-      .locator("#acrPopover")
-      .getAttribute("title")
-      .catch(() => "");
-    result.rating = cleanText(ratingText);
-
-    const ratingMatch = result.rating.match(/(\d+\.?\d*)/);
-    if (ratingMatch) {
-      result.ratingValue = parseFloat(ratingMatch[1]);
+    result.rating = cleanText(raw.rating);
+    // Prefer the bare number shown next to the stars; the title text puts the
+    // scale first in some locales ("5つ星のうち4.3").
+    const ratingNumber = parseFloat(raw.ratingNumber.replace(",", "."));
+    if (!Number.isNaN(ratingNumber)) {
+      result.ratingValue = ratingNumber;
+    } else {
+      const ratingMatch = result.rating.match(/(\d+\.?\d*)/);
+      if (ratingMatch) {
+        result.ratingValue = parseFloat(ratingMatch[1]);
+      }
     }
+    result.reviewCount = extractCount(cleanText(raw.reviewCount));
 
-    result.reviewCount = cleanText(
-      await page
-        .locator("#acrCustomerReviewText")
-        .textContent()
-        .catch(() => "")
-    );
+    result.availability = cleanText(raw.availability);
+    result.isPrime = raw.isPrime;
+    result.seller = cleanText(raw.seller);
 
-    result.availability = cleanText(
-      await page
-        .locator("#availability span, #availability")
-        .first()
-        .textContent()
-        .catch(() => "")
-    );
-
-    result.isPrime = await page
-      .locator(".a-icon-prime, #prime-icon")
-      .isVisible()
-      .catch(() => false);
-
-    result.seller = cleanText(
-      await page
-        .locator("#sellerProfileTriggerId, #merchant-info")
-        .textContent()
-        .catch(() => "")
-    );
-
-    const mainImage = await page
-      .locator("#landingImage, #imgBlkFront, #main-image")
-      .getAttribute("src")
-      .catch(() => "");
-    if (mainImage && !mainImage.includes("data:image")) {
-      result.images.push(mainImage);
+    if (raw.mainImage && !raw.mainImage.includes("data:image")) {
+      result.images.push(raw.mainImage);
     }
-
-    const hiResImage = await page
-      .locator("#landingImage")
-      .getAttribute("data-old-hires")
-      .catch(() => "");
-    if (hiResImage && !result.images.includes(hiResImage)) {
-      result.images.unshift(hiResImage);
+    if (raw.hiResImage && !result.images.includes(raw.hiResImage)) {
+      result.images.unshift(raw.hiResImage);
     }
-
-    const thumbnails = await page.locator("#altImages img").all();
-    for (const thumb of thumbnails.slice(0, 5)) {
-      const src = await thumb.getAttribute("src").catch(() => "");
+    for (const src of raw.thumbnails) {
       if (src && !src.includes("data:image") && !src.includes("icon")) {
         const largeUrl = src.replace(/\._.*_\./, "._AC_SL1500_.");
         if (!result.images.includes(largeUrl)) {
@@ -390,11 +648,8 @@ async function scrapeAmazonProduct(url: string): Promise<ProductData> {
       }
     }
 
-    const featureBullets = await page
-      .locator("#feature-bullets li span.a-list-item")
-      .all();
-    for (const bullet of featureBullets) {
-      const text = cleanText(await bullet.textContent().catch(() => ""));
+    for (const feature of raw.features) {
+      const text = cleanText(feature);
       if (
         text &&
         text.length > 5 &&
@@ -404,122 +659,44 @@ async function scrapeAmazonProduct(url: string): Promise<ProductData> {
       }
     }
 
-    result.description = cleanText(
-      await page
-        .locator("#productDescription p, #productDescription")
-        .first()
-        .textContent()
-        .catch(() => "")
-    );
+    result.description = cleanText(raw.description);
 
-    const breadcrumbs = await page
-      .locator("#wayfinding-breadcrumbs_feature_div li a")
-      .all();
-    const categories: string[] = [];
-    for (const crumb of breadcrumbs) {
-      const text = cleanText(await crumb.textContent().catch(() => ""));
-      if (text) categories.push(text);
+    result.category = raw.breadcrumbs
+      .map((crumb) => cleanText(crumb))
+      .filter(Boolean)
+      .join(" > ");
+
+    for (const [key, value] of raw.specRows) {
+      addSpec(result, key, value, true);
     }
-    result.category = categories.join(" > ");
-
-    const specSelectors = [
-      "#productDetails_techSpec_section_1 tr",
-      "#productDetails_detailBullets_sections1 tr",
-      "#technicalSpecifications_section_1 tr",
-      ".prodDetTable tr",
-      "#productDetails_db_sections tr",
-    ];
-
-    for (const selector of specSelectors) {
-      const rows = await page.locator(selector).all();
-      for (const row of rows) {
-        const key = cleanText(
-          await row
-            .locator("th")
-            .first()
-            .textContent()
-            .catch(() => "")
+    for (const item of raw.bulletItems) {
+      const colonIndex = item.indexOf(":");
+      if (colonIndex > 0) {
+        addSpec(
+          result,
+          item.substring(0, colonIndex),
+          item.substring(colonIndex + 1),
+          true
         );
-        const value = cleanText(
-          await row
-            .locator("td")
-            .first()
-            .textContent()
-            .catch(() => "")
+      }
+    }
+    for (const item of raw.extraItems) {
+      const colonIndex = item.indexOf(":");
+      if (colonIndex > 0) {
+        addSpec(
+          result,
+          item.substring(0, colonIndex),
+          item.substring(colonIndex + 1),
+          false
         );
-
-        if (key && value && key !== value && !value.includes("P.when")) {
-          const cleanKey = key.replace(/[‎\u200E]/g, "").trim();
-          const cleanValue = value.replace(/[‎\u200E]/g, "").trim();
-
-          if (cleanKey && cleanValue) {
-            result.specs[cleanKey] = cleanValue;
-
-            if (cleanKey.toLowerCase().includes("dimension")) {
-              result.productDimensions = cleanValue;
-            }
-            if (
-              cleanKey.toLowerCase().includes("weight") &&
-              !cleanKey.toLowerCase().includes("item")
-            ) {
-              result.weight = cleanValue;
-            }
-            if (matchesAny(cleanKey, DATE_LABELS)) {
-              result.dateFirstAvailable = cleanValue;
-            }
-            if (matchesAny(cleanKey, RANKING_LABELS)) {
-              result.bestSellerRank = cleanValue;
-            }
-          }
-        }
       }
     }
 
-    const detailBullets = await page
-      .locator(
-        "#detailBullets_feature_div li, #productDetails_detailBullets_sections1 li"
-      )
-      .all();
-    for (const bullet of detailBullets) {
-      const text = await bullet.textContent().catch(() => "");
-      if (text) {
-        const colonIndex = text.indexOf(":");
-        if (colonIndex > 0) {
-          const key = cleanText(text.substring(0, colonIndex));
-          const value = cleanText(text.substring(colonIndex + 1));
-          if (key && value && !value.includes("P.when")) {
-            result.specs[key] = value;
-          }
-        }
-      }
-    }
-
-    const additionalInfo = await page
-      .locator(
-        "#productDetails_expanderTables_dep498 tr, #detailBulletsWrapper_feature_div li"
-      )
-      .all();
-    for (const item of additionalInfo) {
-      const text = await item.textContent().catch(() => "");
-      if (text && text.includes(":")) {
-        const parts = text.split(":");
-        if (parts.length >= 2) {
-          const key = cleanText(parts[0]);
-          const value = cleanText(parts.slice(1).join(":"));
-          if (key && value && !result.specs[key]) {
-            result.specs[key] = value;
-          }
-        }
-      }
-    }
-
+    // Safety net: drop anything that still looks like leaked script, or is
+    // too long to be a spec.
+    const scriptLike = /P\.when\(|window\.\w|\bvar\s+\w+\s*=|\bfunction\s*\(/;
     for (const [key, value] of Object.entries(result.specs)) {
-      if (
-        value.includes("var ") ||
-        value.includes("function") ||
-        value.includes("window.") ||
-        value.length > 500
-      ) {
+      if (scriptLike.test(value) || value.length > 500) {
         delete result.specs[key];
       }
     }
@@ -580,88 +757,25 @@ async function searchAmazon(
       return result;
     }
 
-    result.totalResults = cleanText(
-      await page
-        .locator(".s-result-count, .sg-col-inner h1")
-        .first()
-        .textContent()
-        .catch(() => "")
-    );
+    const raw = await page.evaluate(extractSearchInPage, maxResults);
 
-    const items = await page
-      .locator('[data-component-type="s-search-result"]')
-      .all();
+    result.totalResults = cleanText(raw.totalResults);
 
-    for (const item of items.slice(0, maxResults)) {
-      try {
-        const asin =
-          (await item.getAttribute("data-asin").catch(() => "")) || "";
-        if (!asin) continue;
-
-        const titleEl = item
-          .locator("h2 a span, .a-link-normal .a-text-normal")
-          .first();
-        const title = cleanText(await titleEl.textContent().catch(() => ""));
-
-        const linkEl = item.locator("h2 a, .a-link-normal").first();
-        const href = await linkEl.getAttribute("href").catch(() => "");
-        const url = href ? `https://${domain}${href.split("?")[0]}` : "";
-
-        const price = cleanText(
-          await item
-            .locator(".a-price .a-offscreen")
-            .first()
-            .textContent()
-            .catch(() => "")
-        );
-
-        const rating = cleanText(
-          await item
-            .locator(".a-icon-star-small .a-icon-alt, .a-icon-star .a-icon-alt")
-            .first()
-            .textContent()
-            .catch(() => "")
-        );
-
-        const reviewCount = cleanText(
-          await item
-            .locator('[aria-label*="rating"], .a-size-small .a-link-normal')
-            .first()
-            .textContent()
-            .catch(() => "")
-        );
-
-        const image =
-          (await item
-            .locator(".s-image")
-            .first()
-            .getAttribute("src")
-            .catch(() => "")) || "";
-
-        const isPrime = await item
-          .locator(".a-icon-prime")
-          .isVisible()
-          .catch(() => false);
-        const isBestSeller = await item
-          .locator(".a-badge-text")
-          .isVisible()
-          .catch(() => false);
-
-        if (title && asin) {
-          result.results.push({
-            asin,
-            title,
-            url,
-            price,
-            rating,
-            reviewCount,
-            image,
-            isPrime,
-            isBestSeller,
-          });
-        }
-      } catch {
-      }
+    // Sponsored results only expose an ad-redirect href (/sspa/click...), so
+    // the product link is built from the ASIN instead.
+    const host = domain.replace(/^www\./, "");
+    for (const item of raw.items) {
+      result.results.push({
+        asin: item.asin,
+        title: cleanText(item.title),
+        url: `https://www.${host}/dp/${item.asin}`,
+        price: cleanText(item.price),
+        rating: cleanText(item.rating),
+        reviewCount: item.reviewCount,
+        image: item.image,
+        isPrime: item.isPrime,
+        isBestSeller: item.isBestSeller,
+      });
     }
   } catch (error) {
     result.error = `Error searching: ${
